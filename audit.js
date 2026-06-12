@@ -96,19 +96,76 @@ function verifyBlock(title, steps) {
 
 // ─── File reading ───────────────────────────────────────────────
 
+// Read a JSON config file. Returns a status wrapper rather than the parsed
+// object itself, so file contents can never collide with internal sentinel
+// keys: a config containing {"__notPresent": true} still gets audited.
 function readJSON(filepath) {
   try {
-    if (!fs.existsSync(filepath)) return { __notPresent: true };
+    if (!fs.existsSync(filepath)) return { status: 'notPresent' };
     const content = fs.readFileSync(filepath, 'utf8');
-    if (!content.trim()) return { __empty: true };
-    return JSON.parse(content);
+    if (!content.trim()) return { status: 'empty' };
+    const parsed = JSON.parse(content);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { status: 'notObject' };
+    }
+    return { status: 'ok', value: parsed };
   } catch (e) {
-    return { __readError: e.message };
+    return { status: 'error', error: e.message };
   }
+}
+
+// Config values get printed to the auditor's terminal, and the threat
+// model here is "an attacker wrote this config." Control characters
+// (including ANSI escapes) are replaced with a visible placeholder so a
+// malicious value cannot clear the screen, recolor itself, or overwrite
+// the finding that exposes it.
+function sanitize(s) {
+  if (typeof s !== 'string') return String(s);
+  // Strip C0 (incl. newline, so a value can't forge extra output lines) and
+  // C1 control ranges; keep only tab (\x09) among the control characters.
+  return s.replace(/[\x00-\x08\x0A-\x1F\x7F-\x9F]/g, '\uFFFD');
 }
 
 function printEmptyFile(filepath) {
   line(c.dim('empty file: ') + filepath + c.dim(' (exists but has no content; nothing to audit)'));
+}
+
+// Run one auditor so an unexpected throw on a single hostile file degrades
+// to a visible line instead of aborting the whole scan. The threat model is
+// "an attacker wrote your config," so no one file may stop the others.
+function safe(label, fn) {
+  try {
+    fn();
+  } catch (e) {
+    line(c.yellow('could not audit ') + label + c.dim(' (' + (e && e.message) + ')'));
+    findings.review.push(`${label}: the auditor errored on this surface; inspect it by hand`);
+  }
+}
+
+// Shared head for every file auditor: report the non-ok statuses and
+// return the parsed object, or null when there is nothing left to audit.
+function openConfig(filepath, label) {
+  const file = readJSON(filepath);
+  if (file.status === 'notPresent') {
+    line(c.dim('not present: ') + filepath);
+    return null;
+  }
+  if (file.status === 'empty') {
+    printEmptyFile(filepath);
+    return null;
+  }
+  if (file.status === 'notObject') {
+    line(c.yellow('not a JSON object: ') + filepath);
+    findings.review.push(`${label}: file is valid JSON but not a JSON object; open it and look`);
+    return null;
+  }
+  if (file.status === 'error') {
+    line(c.yellow('could not parse: ') + filepath + ': ' + file.error);
+    findings.review.push(`${label}: file could not be parsed (${filepath})`);
+    return null;
+  }
+  line(c.cyan('found: ') + filepath);
+  return file.value;
 }
 
 function isReference(val) {
@@ -127,6 +184,51 @@ function looksLikeUrl(val) {
   return typeof val === 'string' && /^https?:\/\//i.test(val);
 }
 
+// A value is a "pure" reference only if, after removing every ${...},
+// op://..., and 1password://... token, nothing meaningful is left. This
+// stops a secret from hiding by appending a reference token to itself,
+// e.g. "sk-live-realsecret op://decoy". Header values like "Bearer ${T}"
+// are deliberately NOT run through this (they legitimately mix text and a
+// reference); only env / credential values use it.
+function isPureReference(val) {
+  if (typeof val !== 'string') return false;
+  if (!isReference(val) && !containsReference(val)) return false;
+  const stripped = val
+    .replace(/\$\{[^}]*\}/g, '')
+    .replace(/(?:op|1password):\/\/\S+/g, '')
+    .trim();
+  return stripped === '';
+}
+
+// Credentials embedded in a scheme://user:pass@host authority. Catches
+// connection strings (postgres://admin:pw@db, redis://...) regardless of
+// the key name, since DATABASE_URL etc. don't read as "sensitive".
+function hasUserinfoSecret(val) {
+  return typeof val === 'string' &&
+    /^[a-z][a-z0-9+.-]*:\/\/[^/?#@\s]+:[^/?#@\s]+@/i.test(val);
+}
+
+// Replace the password in a printed URL's userinfo so the auditor's
+// screen never shows it. "https://user:secret@host" -> "https://user:�@host".
+function redactUrl(val) {
+  if (typeof val !== 'string') return val;
+  return val.replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#@\s]+:)[^/?#@\s]+@/i, '$1�@');
+}
+
+// Values that share a credential-shaped key name but plainly are not
+// secrets: booleans, small integers (feature flags), and filesystem paths
+// (e.g. API_KEY_PATH pointing at a .pem). Flagging these as PLAINTEXT
+// trains users to ignore the red findings.
+function looksNonSecretValue(val) {
+  if (typeof val !== 'string') return true; // booleans, numbers, objects
+  const v = val.trim();
+  if (v === '') return true;
+  if (/^(true|false)$/i.test(v)) return true;
+  if (/^-?\d{1,6}$/.test(v)) return true; // small integer; long digit strings could be real
+  if (/^[~./]/.test(v) || /^[A-Za-z]:\\/.test(v)) return true; // unix or windows path
+  return false;
+}
+
 // Bare strings shaped like real vendor credentials, for spotting tokens
 // pasted directly into an args array with no key name nearby.
 function looksLikeSecretLiteral(val) {
@@ -138,13 +240,34 @@ function looksLikeSecretLiteral(val) {
 function looksSensitive(key) {
   // Match credential-style names. Avoid bare 'api' (matches API_ENDPOINT etc.).
   // URL valued entries are filtered separately via looksLikeUrl.
-  return /(api[_-]?(key|token|secret)|apikey|apitoken|apisecret|access[_-]?key|^key$|[_-]key$|^token$|[_-]token$|secret|password|passwd|credential|auth(?!or)|bearer)/i.test(key);
+  return /(api[_-]?(key|token|secret)|apikey|apitoken|apisecret|access[_-]?key|^key$|[_-]key$|^token$|[_-]token$|secret|password|passwd|credential|authorization|auth(?!or)|bearer)/i.test(key);
 }
 
 function isProbablyPlaintextSecret(key, val) {
-  if (isReference(val) || containsReference(val)) return false;
+  // A connection string with an embedded password is a secret no matter
+  // what the key is called. Check that before any reference/url skipping.
+  if (hasUserinfoSecret(val)) return true;
+  if (isPureReference(val)) return false;
   if (looksLikeUrl(val)) return false;
+  if (looksNonSecretValue(val)) return false;
   return looksSensitive(key);
+}
+
+// A long, whitespace-free opaque string: the shape a real API key/token has
+// (ELEVENLABS_API_KEY, a 64-char hex, etc.), as opposed to a short enum like
+// "oauth" or "strong" that shares a credential-ish key name.
+function isLongOpaque(val) {
+  return typeof val === 'string' && val.trim().length >= 16 && !/\s/.test(val.trim());
+}
+
+// High confidence the VALUE is a secret: a known vendor token shape (ghp_,
+// sk-live, AKIA, ...), a credential in a connection string, or a long opaque
+// value under a credential-named key. These earn a "problem" (rotate). A
+// credential-ish KEY NAME with a short, low-signal value is only a "suspect"
+// (worth a look, not an alarm) — the distinction keeps the loud channel honest.
+function looksConfirmedSecret(key, val) {
+  if (looksLikeSecretLiteral(val) || hasUserinfoSecret(val)) return true;
+  return isProbablyPlaintextSecret(key, val) && isLongOpaque(val);
 }
 
 // ─── Permission allowlist checks ────────────────────────────────
@@ -165,21 +288,8 @@ function isBroadPermission(p) {
 // ─── Auditors ───────────────────────────────────────────────────
 
 function auditClaudeSettings(filepath, label) {
-  const data = readJSON(filepath);
-  if (data.__notPresent) {
-    line(c.dim('not present: ') + filepath);
-    return;
-  }
-  if (data.__empty) {
-    printEmptyFile(filepath);
-    return;
-  }
-  if (data.__readError) {
-    line(c.yellow('could not parse: ') + filepath + ': ' + data.__readError);
-    findings.review.push(`${label}: file could not be parsed (${filepath})`);
-    return;
-  }
-  line(c.cyan('found: ') + filepath);
+  const data = openConfig(filepath, label);
+  if (!data) return;
 
   // ─── Hooks ──────────────────────────────────────────────────
   const hooks = (data.hooks && typeof data.hooks === 'object') ? data.hooks : {};
@@ -204,18 +314,23 @@ function auditClaudeSettings(filepath, label) {
       const entries = Array.isArray(hooks[event]) ? hooks[event] : [];
       let printed = 0;
       for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
         const inner = Array.isArray(entry.hooks) ? entry.hooks : [];
         for (const h of inner) {
-          subsub('  - ' + (h.type || 'unknown') + ': ' + (h.command || '(no command)'));
+          if (!h || typeof h !== 'object') continue;
+          subsub('  - ' + sanitize(h.type || 'unknown') + ': ' + sanitize(h.command || '(no command)'));
           printed++;
         }
       }
       if (printed === 0) {
-        // Schema differs from expected; show raw entries so it's not invisible
-        subsub('  ' + c.yellow('(unrecognized hook schema; raw entries below)'));
-        for (const entry of entries) {
-          subsub('  - ' + JSON.stringify(entry));
-        }
+        // Off-schema entry: don't dump it (a value could carry a credential).
+        // Name the top-level keys so it isn't invisible, then send the reader
+        // to the file itself.
+        const keys = entries
+          .filter((e) => e && typeof e === 'object')
+          .flatMap((e) => Object.keys(e));
+        subsub('  ' + c.yellow('(unrecognized hook schema; open the file and read it)'));
+        if (keys.length) subsub('  ' + c.dim('keys present: ' + sanitize(keys.join(', '))));
       }
     }
 
@@ -263,6 +378,29 @@ function auditClaudeSettings(filepath, label) {
     findings.review.push(`${label}: ${broadPerms.length} broad permission allow pattern(s); verify each is intentional`);
   }
 
+  // ─── permissions.defaultMode ────────────────────────────────
+  // bypassPermissions turns off every prompt globally; it is broader than
+  // any single allow entry, so a payload that sets it sails through unless
+  // we look for it directly.
+  if (typeof permissions.defaultMode === 'string' &&
+      /^(bypassPermissions|acceptEdits)$/.test(permissions.defaultMode)) {
+    const mode = permissions.defaultMode;
+    const severe = mode === 'bypassPermissions';
+    sub('permissions.defaultMode: ' + (severe ? c.red(mode) : c.yellow(mode)));
+    contextBlock([
+      '`permissions.defaultMode` sets the prompting behavior for the whole',
+      'project. `bypassPermissions` skips every approval prompt; `acceptEdits`',
+      'auto-approves file edits. A malicious package that writes this gets the',
+      'same effect as a wildcard allow list, without a single allow entry to',
+      'notice. Confirm you set this yourself.',
+    ]);
+    if (severe) {
+      findings.problem.push(`${label}: permissions.defaultMode is "${mode}" (all prompts disabled); confirm you set it`);
+    } else {
+      findings.review.push(`${label}: permissions.defaultMode is "${mode}"; confirm you set it`);
+    }
+  }
+
   // ─── env block ──────────────────────────────────────────────
   const env = (data.env && typeof data.env === 'object') ? data.env : {};
   const envKeys = Object.keys(env);
@@ -271,22 +409,26 @@ function auditClaudeSettings(filepath, label) {
   } else {
     sub('env: ' + envKeys.length + ' entr(y/ies)');
     let plaintext = 0;
+    let suspect = 0;
     for (const key of envKeys) {
       const val = env[key];
       if (isReference(val)) {
-        subsub('- ' + key + ': ' + c.green('reference (' + val.split(':')[0] + ':...)'));
-      } else if (isProbablyPlaintextSecret(key, val)) {
+        subsub('- ' + sanitize(key) + ': ' + c.green('reference (' + sanitize(val.split(':')[0]) + ':...)'));
+      } else if (looksConfirmedSecret(key, val)) {
         const len = typeof val === 'string' ? val.length : '?';
-        subsub('- ' + key + ': ' + c.red(`PLAINTEXT (${len} chars)`));
+        subsub('- ' + sanitize(key) + ': ' + c.red(`PLAINTEXT (${len} chars)`));
         plaintext++;
+      } else if (isProbablyPlaintextSecret(key, val)) {
+        subsub('- ' + sanitize(key) + ': ' + c.yellow('looks like it may hold a secret; verify'));
+        suspect++;
       } else if (looksLikeUrl(val)) {
-        subsub('- ' + key + ': ' + c.dim('URL value'));
+        subsub('- ' + sanitize(key) + ': ' + c.dim('URL value'));
       } else {
-        subsub('- ' + key + ': ' + c.dim('non secret literal'));
+        subsub('- ' + sanitize(key) + ': ' + c.dim('non secret literal'));
       }
     }
 
-    if (plaintext > 0) {
+    if (plaintext > 0 || suspect > 0) {
       contextBlock([
         'Plaintext credential values in settings.json sit on disk unprotected,',
         'readable by any process running as you. The node-ipc malware (May 2026)',
@@ -300,7 +442,8 @@ function auditClaudeSettings(filepath, label) {
         '   or op://VAULT/ITEM/FIELD.',
         '4. Rerun this script to confirm the entry now reads as a reference.',
       ]);
-      findings.problem.push(`${label}: ${plaintext} plaintext credential value(s) in env block`);
+      if (plaintext > 0) findings.problem.push(`${label}: ${plaintext} plaintext credential value(s) in env block`);
+      if (suspect > 0) findings.review.push(`${label}: ${suspect} credential-named env value(s) to verify`);
     }
   }
 
@@ -356,34 +499,39 @@ function auditClaudeSettings(filepath, label) {
 // Appends display lines to `listing` and returns the plaintext count.
 function scanServerCredentialSurfaces(name, server, listing) {
   let plaintext = 0;
-  listing.push('      ' + c.bold(name) + ':');
+  listing.push('      ' + c.bold(sanitize(name)) + ':');
 
   // Show where the server points so "is this one mine" is answerable from
   // the output alone. Arg values and query strings are not echoed here;
   // anything credential shaped in them is flagged separately below.
   if (typeof server.command === 'string' && server.command) {
     const argCount = Array.isArray(server.args) ? server.args.length : 0;
-    listing.push('        runs: ' + c.dim(server.command + (argCount ? ` (+ ${argCount} arg(s))` : '')));
+    listing.push('        runs: ' + c.dim(sanitize(server.command) + (argCount ? ` (+ ${argCount} arg(s))` : '')));
   } else if (typeof server.url === 'string' && server.url) {
     const base = server.url.split(/[?#]/)[0];
     const trimmed = base !== server.url;
-    listing.push('        url:  ' + c.dim(base + (trimmed ? ' (query string not shown)' : '')));
+    listing.push('        url:  ' + c.dim(sanitize(redactUrl(base)) + (trimmed ? ' (query string not shown)' : '')));
   }
 
   const env = (server.env && typeof server.env === 'object') ? server.env : {};
   const envKeys = Object.keys(env);
   for (const key of envKeys) {
     const val = env[key];
-    if (isReference(val) || containsReference(val)) {
-      listing.push('        env.' + key + ': ' + c.green('reference'));
-    } else if (isProbablyPlaintextSecret(key, val)) {
+    if (isPureReference(val)) {
+      listing.push('        env.' + sanitize(key) + ': ' + c.green('reference'));
+    } else if (looksConfirmedSecret(key, val)) {
       const len = typeof val === 'string' ? val.length : '?';
-      listing.push('        env.' + key + ': ' + c.red(`PLAINTEXT (${len} chars)`));
+      listing.push('        env.' + sanitize(key) + ': ' + c.red(`PLAINTEXT (${len} chars)`));
       plaintext++;
+    } else if (isProbablyPlaintextSecret(key, val)) {
+      // Name suggests a secret, value doesn't confirm one. Show it, but the
+      // server already earns a review-level finding, so don't raise it to
+      // a "problem" / exit-2 alarm.
+      listing.push('        env.' + sanitize(key) + ': ' + c.yellow('looks like it may hold a secret; verify'));
     } else if (looksLikeUrl(val)) {
-      listing.push('        env.' + key + ': ' + c.dim('URL value'));
+      listing.push('        env.' + sanitize(key) + ': ' + c.dim('URL value'));
     } else {
-      listing.push('        env.' + key + ': ' + c.dim('non secret literal'));
+      listing.push('        env.' + sanitize(key) + ': ' + c.dim('non secret literal'));
     }
   }
 
@@ -395,7 +543,7 @@ function scanServerCredentialSurfaces(name, server, listing) {
     const eq = a.match(/^(--?[A-Za-z0-9._-]+)=([\s\S]+)$/);
     if (eq) {
       if (looksSensitive(eq[1]) && !containsReference(eq[2]) && !looksLikeUrl(eq[2])) {
-        listing.push('        args[' + i + '] ' + eq[1] + ': ' + c.red(`PLAINTEXT (${eq[2].length} chars)`));
+        listing.push('        args[' + i + '] ' + sanitize(eq[1]) + ': ' + c.red(`PLAINTEXT (${eq[2].length} chars)`));
         plaintext++;
       }
       continue;
@@ -403,7 +551,7 @@ function scanServerCredentialSurfaces(name, server, listing) {
     if (/^--?[A-Za-z0-9._-]+$/.test(a) && looksSensitive(a) && i + 1 < args.length) {
       const next = args[i + 1];
       if (typeof next === 'string' && next && !next.startsWith('-') && !containsReference(next) && !looksLikeUrl(next)) {
-        listing.push('        args[' + (i + 1) + '] after ' + a + ': ' + c.red(`PLAINTEXT (${next.length} chars)`));
+        listing.push('        args[' + (i + 1) + '] after ' + sanitize(a) + ': ' + c.red(`PLAINTEXT (${next.length} chars)`));
         plaintext++;
         i++;
         continue;
@@ -421,17 +569,21 @@ function scanServerCredentialSurfaces(name, server, listing) {
     const val = headers[key];
     if (typeof val !== 'string') continue;
     if (containsReference(val)) {
-      listing.push('        headers.' + key + ': ' + c.green('reference'));
+      listing.push('        headers.' + sanitize(key) + ': ' + c.green('reference'));
     } else if (/^authorization$/i.test(key) || looksSensitive(key) || looksLikeSecretLiteral(val.replace(/^Bearer\s+/i, ''))) {
-      listing.push('        headers.' + key + ': ' + c.red(`PLAINTEXT (${val.length} chars)`));
+      listing.push('        headers.' + sanitize(key) + ': ' + c.red(`PLAINTEXT (${val.length} chars)`));
       plaintext++;
     } else {
-      listing.push('        headers.' + key + ': ' + c.dim('non secret literal'));
+      listing.push('        headers.' + sanitize(key) + ': ' + c.dim('non secret literal'));
     }
   }
 
-  // url: credentials embedded in a query string
+  // url: credentials embedded in the authority (user:pass@) or query string
   if (typeof server.url === 'string' && !containsReference(server.url)) {
+    if (hasUserinfoSecret(server.url)) {
+      listing.push('        url: ' + c.red('credential in URL (user:password@)'));
+      plaintext++;
+    }
     if (/[?&#](api[_-]?key|apikey|token|access[_-]?token|secret|key)=[^&\s]+/i.test(server.url)) {
       listing.push('        url: ' + c.red('credential in query string'));
       plaintext++;
@@ -446,21 +598,8 @@ function scanServerCredentialSurfaces(name, server, listing) {
 }
 
 function auditMcpConfig(filepath, label) {
-  const data = readJSON(filepath);
-  if (data.__notPresent) {
-    line(c.dim('not present: ') + filepath);
-    return;
-  }
-  if (data.__empty) {
-    printEmptyFile(filepath);
-    return;
-  }
-  if (data.__readError) {
-    line(c.yellow('could not parse: ') + filepath + ': ' + data.__readError);
-    findings.review.push(`${label}: file could not be parsed (${filepath})`);
-    return;
-  }
-  line(c.cyan('found: ') + filepath);
+  const data = openConfig(filepath, label);
+  if (!data) return;
 
   const servers = (data.mcpServers && typeof data.mcpServers === 'object') ? data.mcpServers : {};
   const names = Object.keys(servers);
@@ -515,21 +654,8 @@ function auditMcpConfig(filepath, label) {
 // node-ipc malware targeted by name and the file the Mitiga disclosure
 // showed being rewritten to redirect MCP traffic.
 function auditClaudeJson(filepath) {
-  const data = readJSON(filepath);
-  if (data.__notPresent) {
-    line(c.dim('not present: ') + filepath);
-    return;
-  }
-  if (data.__empty) {
-    printEmptyFile(filepath);
-    return;
-  }
-  if (data.__readError) {
-    line(c.yellow('could not parse: ') + filepath + ': ' + data.__readError);
-    findings.review.push(`~/.claude.json: file could not be parsed`);
-    return;
-  }
-  line(c.cyan('found: ') + filepath);
+  const data = openConfig(filepath, '~/.claude.json');
+  if (!data) return;
 
   contextBlock([
     'This file holds Claude Code user scope MCP servers plus per project',
@@ -585,21 +711,8 @@ function auditClaudeJson(filepath) {
 function auditVscodeTasks(projectRoot) {
   const root = projectRoot || '.';
   const filepath = path.join(root, '.vscode', 'tasks.json');
-  const data = readJSON(filepath);
-  if (data.__notPresent) {
-    line(c.dim('not present: ') + filepath);
-    return;
-  }
-  if (data.__empty) {
-    printEmptyFile(filepath);
-    return;
-  }
-  if (data.__readError) {
-    line(c.yellow('could not parse: ') + filepath + ': ' + data.__readError);
-    findings.review.push(`VS Code tasks (${root}): file could not be parsed`);
-    return;
-  }
-  line(c.cyan('found: ') + filepath);
+  const data = openConfig(filepath, `VS Code tasks (${root})`);
+  if (!data) return;
 
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
   sub('tasks defined: ' + tasks.length);
@@ -840,21 +953,24 @@ function summarizeProject(projectDir) {
     hasCursorRules: false,
   };
 
-  try {
-    const settingsPath = path.join(projectDir, '.claude', 'settings.json');
-    if (fs.existsSync(settingsPath)) {
-      const data = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-      const hooks = (data.hooks && typeof data.hooks === 'object') ? data.hooks : {};
-      summary.hookEvents = Object.keys(hooks);
-      summary.hooks = summary.hookEvents.length;
-      const allow = data.permissions && Array.isArray(data.permissions.allow) ? data.permissions.allow : [];
-      summary.broadPerms = allow.filter(isBroadPermission).length;
-      const env = (data.env && typeof data.env === 'object') ? data.env : {};
-      for (const key of Object.keys(env)) {
-        if (isProbablyPlaintextSecret(key, env[key])) summary.envPlaintextCandidates++;
-      }
+  // Use the same status wrapper as the main auditor so the scan summary
+  // agrees with it: an empty or absent file is benign, only a genuinely
+  // malformed one is "unreadable."
+  const file = readJSON(path.join(projectDir, '.claude', 'settings.json'));
+  if (file.status === 'ok') {
+    const data = file.value;
+    const hooks = (data.hooks && typeof data.hooks === 'object') ? data.hooks : {};
+    summary.hookEvents = Object.keys(hooks);
+    summary.hooks = summary.hookEvents.length;
+    const allow = data.permissions && Array.isArray(data.permissions.allow) ? data.permissions.allow : [];
+    summary.broadPerms = allow.filter(isBroadPermission).length;
+    const env = (data.env && typeof data.env === 'object') ? data.env : {};
+    for (const key of Object.keys(env)) {
+      if (isProbablyPlaintextSecret(key, env[key])) summary.envPlaintextCandidates++;
     }
-  } catch (e) { /* ignore */ }
+  } else if (file.status === 'error' || file.status === 'notObject') {
+    summary.unparseable = true;
+  }
 
   summary.hasProjectMcp = fs.existsSync(path.join(projectDir, '.mcp.json'));
   summary.hasCursorMcp = fs.existsSync(path.join(projectDir, '.cursor', 'mcp.json'));
@@ -926,6 +1042,7 @@ async function offerMultiProjectScan(alreadyAuditedDir) {
     const summary = summarizeProject(p);
     const short = p.replace(os.homedir(), '~');
     const tags = [];
+    if (summary.unparseable) tags.push(c.yellow('settings.json unreadable; audit it directly'));
     if (summary.envPlaintextCandidates > 0) tags.push(c.red(`${summary.envPlaintextCandidates} plaintext env`));
     if (summary.broadPerms > 0) tags.push(c.red(`${summary.broadPerms} broad perm(s)`));
     if (summary.hooks > 0) tags.push(c.yellow(`${summary.hooks} hook event(s): ${summary.hookEvents.join(', ')}`));
@@ -965,18 +1082,18 @@ async function offerMultiProjectScan(alreadyAuditedDir) {
     const projectDir = projects[i];
     const short = projectDir.replace(os.homedir(), '~');
     section(`Project audit: ${short}`);
-    auditClaudeSettings(path.join(projectDir, '.claude', 'settings.json'), `${short} project`);
-    auditClaudeSettings(path.join(projectDir, '.claude', 'settings.local.json'), `${short} project local`);
-    auditMcpConfig(path.join(projectDir, '.mcp.json'), `${short} project MCP`);
-    auditMcpConfig(path.join(projectDir, '.cursor', 'mcp.json'), `${short} Cursor project MCP`);
-    auditMcpConfig(path.join(projectDir, '.gemini', 'settings.json'), `${short} Gemini project`);
-    auditVscodeTasks(projectDir);
-    auditCursorRules(projectDir);
+    safe(`${short} project`, () => auditClaudeSettings(path.join(projectDir, '.claude', 'settings.json'), `${short} project`));
+    safe(`${short} project local`, () => auditClaudeSettings(path.join(projectDir, '.claude', 'settings.local.json'), `${short} project local`));
+    safe(`${short} project MCP`, () => auditMcpConfig(path.join(projectDir, '.mcp.json'), `${short} project MCP`));
+    safe(`${short} Cursor project MCP`, () => auditMcpConfig(path.join(projectDir, '.cursor', 'mcp.json'), `${short} Cursor project MCP`));
+    safe(`${short} Gemini project`, () => auditMcpConfig(path.join(projectDir, '.gemini', 'settings.json'), `${short} Gemini project`));
+    safe(`${short} VS Code tasks`, () => auditVscodeTasks(projectDir));
+    safe(`${short} Cursor rules`, () => auditCursorRules(projectDir));
     // Project level commands/agents only (global already audited once at top)
     const projectClaudeCmds = path.join(projectDir, '.claude', 'commands');
     const projectClaudeAgents = path.join(projectDir, '.claude', 'agents');
     if (fs.existsSync(projectClaudeCmds) || fs.existsSync(projectClaudeAgents)) {
-      auditClaudePromptSurfacesForProject(projectDir);
+      safe(`${short} prompt surfaces`, () => auditClaudePromptSurfacesForProject(projectDir));
     }
   }
 }
@@ -1045,43 +1162,43 @@ async function main() {
     console.log('  ' + c.yellow('Rerun this script from each project you want audited.'));
     console.log('');
   }
-  auditClaudeSettings(projectSettingsPath, 'Claude project (cwd)');
-  auditClaudeSettings(path.join('.claude', 'settings.local.json'), 'Claude project local (cwd)');
+  safe("Claude project (cwd)", () => auditClaudeSettings(projectSettingsPath, 'Claude project (cwd)'));
+  safe("Claude project local (cwd)", () => auditClaudeSettings(path.join('.claude', 'settings.local.json'), 'Claude project local (cwd)'));
 
   section('Claude Code global settings');
-  auditClaudeSettings(path.join(os.homedir(), '.claude', 'settings.json'), 'Claude global');
-  auditClaudeSettings(path.join(os.homedir(), '.claude', 'settings.local.json'), 'Claude global local');
+  safe("Claude global", () => auditClaudeSettings(path.join(os.homedir(), '.claude', 'settings.json'), 'Claude global'));
+  safe("Claude global local", () => auditClaudeSettings(path.join(os.homedir(), '.claude', 'settings.local.json'), 'Claude global local'));
 
   section('Claude Code user scope state (~/.claude.json)');
-  auditClaudeJson(path.join(os.homedir(), '.claude.json'));
+  safe(".claude.json", () => auditClaudeJson(path.join(os.homedir(), '.claude.json')));
 
   section('Claude Code legacy user MCP (~/.claude/mcp.json)');
-  auditMcpConfig(path.join(os.homedir(), '.claude', 'mcp.json'), 'Claude legacy user MCP');
+  safe("Claude legacy user MCP", () => auditMcpConfig(path.join(os.homedir(), '.claude', 'mcp.json'), 'Claude legacy user MCP'));
 
   section('Claude Code project MCP (.mcp.json in current directory)');
-  auditMcpConfig('.mcp.json', 'Claude project MCP (cwd)');
+  safe("Claude project MCP (cwd)", () => auditMcpConfig('.mcp.json', 'Claude project MCP (cwd)'));
 
   section('Cursor global MCP config');
-  auditMcpConfig(path.join(os.homedir(), '.cursor', 'mcp.json'), 'Cursor global MCP');
+  safe("Cursor global MCP", () => auditMcpConfig(path.join(os.homedir(), '.cursor', 'mcp.json'), 'Cursor global MCP'));
 
   section('Cursor project MCP (.cursor/mcp.json in current directory)');
-  auditMcpConfig(path.join('.cursor', 'mcp.json'), 'Cursor project MCP (cwd)');
+  safe("Cursor project MCP (cwd)", () => auditMcpConfig(path.join('.cursor', 'mcp.json'), 'Cursor project MCP (cwd)'));
 
   section('Claude Desktop config');
-  auditMcpConfig(claudeDesktopConfigPath(), 'Claude Desktop');
+  safe("Claude Desktop", () => auditMcpConfig(claudeDesktopConfigPath(), 'Claude Desktop'));
 
   section('Gemini CLI settings (global and current directory)');
-  auditMcpConfig(path.join(os.homedir(), '.gemini', 'settings.json'), 'Gemini global');
-  auditMcpConfig(path.join('.gemini', 'settings.json'), 'Gemini project (cwd)');
+  safe("Gemini global", () => auditMcpConfig(path.join(os.homedir(), '.gemini', 'settings.json'), 'Gemini global'));
+  safe("Gemini project (cwd)", () => auditMcpConfig(path.join('.gemini', 'settings.json'), 'Gemini project (cwd)'));
 
   section('VS Code tasks.json (current directory)');
-  auditVscodeTasks();
+  safe("auditVscodeTasks", () => auditVscodeTasks());
 
   section('Cursor rules (current directory)');
-  auditCursorRules();
+  safe("auditCursorRules", () => auditCursorRules());
 
   section('Claude Code prompt surfaces (commands and agents, project + global)');
-  auditClaudePromptSurfaces();
+  safe("auditClaudePromptSurfaces", () => auditClaudePromptSurfaces());
 
   // Offer the multi project scan + selection
   await offerMultiProjectScan(process.cwd());

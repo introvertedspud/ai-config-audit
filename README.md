@@ -129,6 +129,8 @@ This tool is one layer, not a security blanket. Specifically, it does **not** ch
 - The contents of hook scripts themselves. The tool shows the command a hook invokes; you still have to open the script and read it.
 - Whether a referenced credential (`${ENV_VAR}` or `op://...`) actually resolves to a non empty value at runtime. An unset reference is treated identically to a working one.
 - Compromise paths that don't touch one of the audited files. Notably, anything already running in your shell or IDE process memory.
+- Projects reachable only through a symlinked directory. The tree scan does not follow symlinks (so it can't get caught in a loop), which means a project linked in from elsewhere won't be discovered. Run the tool from inside it directly.
+- Credential detection is a heuristic, not proof. A value flagged red is worth rotating; a value flagged "verify" is worth a look, not an alarm. The tool can miss an oddly shaped secret and can flag a credential-named setting that isn't one. It points you at things to check; you make the call.
 
 Combine with the other defenses from the article: `op run` patterns for MCP env injection, pnpm 11 defaults, npm staged publishing, `--ignore-scripts`, and a `min-release-age` cooldown in `.npmrc` (npm 11.10 or newer).
 
