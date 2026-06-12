@@ -100,10 +100,15 @@ function readJSON(filepath) {
   try {
     if (!fs.existsSync(filepath)) return { __notPresent: true };
     const content = fs.readFileSync(filepath, 'utf8');
+    if (!content.trim()) return { __empty: true };
     return JSON.parse(content);
   } catch (e) {
     return { __readError: e.message };
   }
+}
+
+function printEmptyFile(filepath) {
+  line(c.dim('empty file: ') + filepath + c.dim(' (exists but has no content; nothing to audit)'));
 }
 
 function isReference(val) {
@@ -163,6 +168,10 @@ function auditClaudeSettings(filepath, label) {
   const data = readJSON(filepath);
   if (data.__notPresent) {
     line(c.dim('not present: ') + filepath);
+    return;
+  }
+  if (data.__empty) {
+    printEmptyFile(filepath);
     return;
   }
   if (data.__readError) {
@@ -442,6 +451,10 @@ function auditMcpConfig(filepath, label) {
     line(c.dim('not present: ') + filepath);
     return;
   }
+  if (data.__empty) {
+    printEmptyFile(filepath);
+    return;
+  }
   if (data.__readError) {
     line(c.yellow('could not parse: ') + filepath + ': ' + data.__readError);
     findings.review.push(`${label}: file could not be parsed (${filepath})`);
@@ -505,6 +518,10 @@ function auditClaudeJson(filepath) {
   const data = readJSON(filepath);
   if (data.__notPresent) {
     line(c.dim('not present: ') + filepath);
+    return;
+  }
+  if (data.__empty) {
+    printEmptyFile(filepath);
     return;
   }
   if (data.__readError) {
@@ -571,6 +588,10 @@ function auditVscodeTasks(projectRoot) {
   const data = readJSON(filepath);
   if (data.__notPresent) {
     line(c.dim('not present: ') + filepath);
+    return;
+  }
+  if (data.__empty) {
+    printEmptyFile(filepath);
     return;
   }
   if (data.__readError) {
